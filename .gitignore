@@ -62,5 +62,6 @@ secrets.json
 /_bin/
 /dist/
 /build/
+/_rpi_scripts/VERSION_BUILD
 
 logrotate.conf

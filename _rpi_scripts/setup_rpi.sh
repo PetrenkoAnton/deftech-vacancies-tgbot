@@ -38,52 +38,25 @@ RestartSec=5
 WantedBy=multi-user.target
 EOF
 
-cat > "$tmp/deftech-tgbot-restart.service" << EOF
-[Unit]
-Description=Restart deftech-tgbot
-After=network.target
-
-[Service]
-Type=oneshot
-ExecStart=/bin/systemctl restart deftech-tgbot
-EOF
-
-cat > "$tmp/deftech-tgbot-restart.timer" << EOF
-[Unit]
-Description=Restart deftech-tgbot every 2 hours
-
-[Timer]
-OnBootSec=2h
-OnUnitActiveSec=2h
-Persistent=true
-
-[Install]
-WantedBy=timers.target
-EOF
-
 echo "Copying setup files..."
 "${SCP[@]}" ../logrotate.conf \
   "$tmp/deftech-tgbot.service" \
-  "$tmp/deftech-tgbot-restart.service" \
-  "$tmp/deftech-tgbot-restart.timer" \
   "$PI_USER@$PI_HOST:/tmp/"
 
-echo "Installing logrotate, systemd service, and restart timer..."
+echo "Installing logrotate and systemd service..."
 "${SSH[@]}" "\
 set -euo pipefail
 sudo mv /tmp/logrotate.conf /etc/logrotate.d/deftech-tgbot
 sudo chown root:root /etc/logrotate.d/deftech-tgbot
 sudo mv /tmp/deftech-tgbot.service /etc/systemd/system/
-sudo mv /tmp/deftech-tgbot-restart.service /etc/systemd/system/
-sudo mv /tmp/deftech-tgbot-restart.timer /etc/systemd/system/
 chmod +x '$PI_ROOT_PATH/$PI_BINARY' || true
-if systemctl list-unit-files | grep -q '^deftech-tgbot.timer'; then
-  sudo systemctl disable --now deftech-tgbot.timer || true
-  sudo rm -f /etc/systemd/system/deftech-tgbot.timer
-fi
+sudo systemctl disable --now deftech-tgbot-restart.timer || true
+sudo systemctl disable --now deftech-tgbot.timer || true
+sudo rm -f /etc/systemd/system/deftech-tgbot-restart.timer
+sudo rm -f /etc/systemd/system/deftech-tgbot.timer
+sudo rm -f /etc/systemd/system/deftech-tgbot-restart.service
 sudo systemctl daemon-reload
 sudo systemctl enable deftech-tgbot
-sudo systemctl enable --now deftech-tgbot-restart.timer
 "
 
-echo "Raspberry Pi setup complete. The bot will auto-start on reboot and restart every 2 hours."
+echo "Raspberry Pi setup complete. The bot will auto-start on reboot and recover automatically after failures."
