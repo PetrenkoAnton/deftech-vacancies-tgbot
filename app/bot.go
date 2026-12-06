@@ -13,6 +13,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"golang.org/x/net/html"
@@ -145,6 +146,7 @@ type Bot struct {
 	companiesPerMessage int
 	version             string
 	buildVersion        string
+	fetchMu             sync.Mutex
 }
 
 // New creates a new bot instance with dependency injection
@@ -166,14 +168,37 @@ func New(token string, adminID string, intervalStr string, publicChatIDStr strin
 		return nil, fmt.Errorf("failed to create cookie jar: %w", err)
 	}
 	httpClient := &http.Client{
-		Timeout: 10 * time.Second,
+		Timeout: 15 * time.Second,
 		Jar:     jar,
+		Transport: &http.Transport{
+			Proxy:                 http.ProxyFromEnvironment,
+			MaxIdleConns:          20,
+			MaxIdleConnsPerHost:   10,
+			IdleConnTimeout:       30 * time.Second,
+			TLSHandshakeTimeout:   10 * time.Second,
+			ResponseHeaderTimeout: 10 * time.Second,
+		},
 	}
 
 	// Initialize database
 	db, err := sql.Open("sqlite", dbName)
 	if err != nil {
 		return nil, fmt.Errorf("failed to open database: %w", err)
+	}
+	db.SetMaxOpenConns(1)
+	db.SetMaxIdleConns(1)
+	db.SetConnMaxLifetime(30 * time.Minute)
+	if _, err := db.Exec("PRAGMA busy_timeout = 5000"); err != nil {
+		db.Close()
+		return nil, fmt.Errorf("failed to configure sqlite busy timeout: %w", err)
+	}
+	if _, err := db.Exec("PRAGMA journal_mode = WAL"); err != nil {
+		db.Close()
+		return nil, fmt.Errorf("failed to configure sqlite journal mode: %w", err)
+	}
+	if err := db.Ping(); err != nil {
+		db.Close()
+		return nil, fmt.Errorf("failed to ping database: %w", err)
 	}
 
 	// Run database migrations
@@ -227,6 +252,9 @@ func New(token string, adminID string, intervalStr string, publicChatIDStr strin
 		interval, err := strconv.Atoi(intervalStr)
 		if err != nil {
 			return nil, fmt.Errorf("invalid INTERVAL: %w", err)
+		}
+		if interval <= 0 {
+			return nil, fmt.Errorf("INTERVAL must be greater than zero")
 		}
 		go bot.startPeriodicPosting(time.Duration(interval) * time.Minute)
 	}
@@ -745,12 +773,25 @@ func (b *Bot) startPeriodicPosting(interval time.Duration) {
 
 	log.Printf("Starting periodic new deftech vacancies posting every %v", interval)
 
+	go func() {
+		if err := b.postDeftechVacancies(); err != nil {
+			log.Printf("Error in initial new deftech vacancies posting: %v", err)
+		}
+	}()
+
 	for {
 		select {
 		case <-ticker.C:
-			if err := b.postDeftechVacancies(); err != nil {
-				log.Printf("Error in periodic new deftech vacancies posting: %v", err)
-			}
+			func() {
+				defer func() {
+					if recovered := recover(); recovered != nil {
+						log.Printf("Recovered from periodic posting panic: %v", recovered)
+					}
+				}()
+				if err := b.postDeftechVacancies(); err != nil {
+					log.Printf("Error in periodic new deftech vacancies posting: %v", err)
+				}
+			}()
 		}
 	}
 }
@@ -839,6 +880,11 @@ func (b *Bot) postDeftechVacancies() error {
 		}
 	}
 	if err != nil {
+		for _, vacancyInfo := range newVacancyInfos {
+			if _, deleteErr := b.db.Exec("DELETE FROM vacancies WHERE title = ?", vacancyInfo.Title); deleteErr != nil {
+				log.Printf("Error rolling back unsent vacancy %q: %v", vacancyInfo.Title, deleteErr)
+			}
+		}
 		return fmt.Errorf("error sending new vacancies after %d attempts: %w", maxRetries, err)
 	}
 
@@ -860,11 +906,10 @@ func newVacanciesHeading(count int) string {
 
 func (b *Bot) formatPublicVacanciesMessage(vacancies []VacancyInfo) string {
 	var message strings.Builder
-	message.WriteString(newVacanciesHeading(len(vacancies)))
 
-	for i, vacancyInfo := range vacancies {
+	for _, vacancyInfo := range vacancies {
 		company := formatCompanyForPublic(vacancyInfo.Company, vacancyInfo.CompanyURL)
-		message.WriteString(fmt.Sprintf("%d. [%s](%s) @ %s\n", i+1, escapeMarkdownLinkText(vacancyInfo.Title), vacancyInfo.URL, company))
+		message.WriteString(fmt.Sprintf("[%s](%s) @ %s\n", escapeMarkdownLinkText(vacancyInfo.Title), vacancyInfo.URL, company))
 	}
 
 	return message.String()
@@ -1113,12 +1158,30 @@ func (b *Bot) handleHelp(c telebot.Context) error {
 
 // getWithUserAgent performs a GET request with a User-Agent header
 func (b *Bot) getWithUserAgent(url string) (*http.Response, error) {
-	req, err := http.NewRequest("GET", url, nil)
-	if err != nil {
-		return nil, err
+	var lastErr error
+	for attempt := 0; attempt < 3; attempt++ {
+		req, err := http.NewRequest(http.MethodGet, url, nil)
+		if err != nil {
+			return nil, err
+		}
+		req.Header.Set("User-Agent", "Mozilla/5.0 (compatible; Bot/1.0)")
+
+		resp, err := b.httpClient.Do(req)
+		if err == nil {
+			if resp.StatusCode == http.StatusOK {
+				return resp, nil
+			}
+			resp.Body.Close()
+			lastErr = fmt.Errorf("unexpected status code: %d", resp.StatusCode)
+		} else {
+			lastErr = err
+		}
+
+		if attempt < 2 {
+			time.Sleep(time.Duration(attempt+1) * time.Second)
+		}
 	}
-	req.Header.Set("User-Agent", "Mozilla/5.0 (compatible; Bot/1.0)")
-	return b.httpClient.Do(req)
+	return nil, lastErr
 }
 
 // fetchXHRPage fetches additional vacancies via AJAX
@@ -1127,30 +1190,40 @@ func (b *Bot) fetchXHRPage(xhrURL, csrfToken string, count int) (*XHRResponse, e
 	data.Set("csrfmiddlewaretoken", csrfToken)
 	data.Set("count", strconv.Itoa(count))
 
-	req, err := http.NewRequest("POST", xhrURL, strings.NewReader(data.Encode()))
-	if err != nil {
-		return nil, err
-	}
-	req.Header.Set("User-Agent", "Mozilla/5.0 (compatible; Bot/1.0)")
-	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
-	req.Header.Set("Referer", b.deftechURL)
+	var lastErr error
+	for attempt := 0; attempt < 3; attempt++ {
+		req, err := http.NewRequest(http.MethodPost, xhrURL, strings.NewReader(data.Encode()))
+		if err != nil {
+			return nil, err
+		}
+		req.Header.Set("User-Agent", "Mozilla/5.0 (compatible; Bot/1.0)")
+		req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+		req.Header.Set("Referer", b.deftechURL)
 
-	resp, err := b.httpClient.Do(req)
-	if err != nil {
-		return nil, err
-	}
-	defer resp.Body.Close()
+		resp, err := b.httpClient.Do(req)
+		if err != nil {
+			lastErr = err
+		} else {
+			if resp.StatusCode != http.StatusOK {
+				resp.Body.Close()
+				lastErr = fmt.Errorf("unexpected status code: %d", resp.StatusCode)
+			} else {
+				var xhrResp XHRResponse
+				decodeErr := json.NewDecoder(resp.Body).Decode(&xhrResp)
+				resp.Body.Close()
+				if decodeErr != nil {
+					lastErr = fmt.Errorf("failed to decode JSON: %w", decodeErr)
+				} else {
+					return &xhrResp, nil
+				}
+			}
+		}
 
-	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("unexpected status code: %d", resp.StatusCode)
+		if attempt < 2 {
+			time.Sleep(time.Duration(attempt+1) * time.Second)
+		}
 	}
-
-	var xhrResp XHRResponse
-	if err := json.NewDecoder(resp.Body).Decode(&xhrResp); err != nil {
-		return nil, fmt.Errorf("failed to decode JSON: %w", err)
-	}
-
-	return &xhrResp, nil
+	return nil, lastErr
 }
 
 // collectText recursively collects text from a node
@@ -1211,6 +1284,11 @@ func (b *Bot) handleFetchNewest(c telebot.Context) error {
 	}
 
 	if err := c.Send(message.String(), telebot.ModeMarkdown, telebot.NoPreview, b.keyboardBuilder.GetCommandKeyboardWithHideAll(), telebot.Silent); err != nil {
+		for _, vacancyInfo := range newVacancyInfos {
+			if _, deleteErr := b.db.Exec("DELETE FROM vacancies WHERE title = ?", vacancyInfo.Title); deleteErr != nil {
+				log.Printf("Error rolling back unsent vacancy %q: %v", vacancyInfo.Title, deleteErr)
+			}
+		}
 		return err
 	}
 
@@ -1517,6 +1595,11 @@ func (b *Bot) handleBackToMenu(c telebot.Context) error {
 
 // FetchJobTitlesFromDeftech fetches and parses job titles from deftech.dou.ua page with pagination
 func (b *Bot) FetchJobTitlesFromDeftech() ([]VacancyInfo, error) {
+	if !b.fetchMu.TryLock() {
+		return nil, fmt.Errorf("vacancy fetch is already in progress")
+	}
+	defer b.fetchMu.Unlock()
+
 	pageURL := b.deftechURL
 
 	resp, err := b.getWithUserAgent(pageURL)
@@ -1722,6 +1805,11 @@ func (b *Bot) Start() {
 // Stop stops the bot gracefully
 func (b *Bot) Stop() {
 	log.Println("Bot stopped")
+	if b.httpClient != nil {
+		if transport, ok := b.httpClient.Transport.(*http.Transport); ok {
+			transport.CloseIdleConnections()
+		}
+	}
 	if b.db != nil {
 		b.db.Close()
 	}
