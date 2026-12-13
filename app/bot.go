@@ -1522,7 +1522,7 @@ func collectText(n *html.Node, text *strings.Builder) {
 func (b *Bot) handleFetchNewest(c telebot.Context) error {
 	log.Printf("Command /fetch_newest received")
 	// Show loading message
-	c.Send(fmt.Sprintf("Fetching new vacancies from [%s](%s) →", b.deftechURL, b.deftechURL), telebot.ModeMarkdown, telebot.Silent)
+	c.Send(fmt.Sprintf("Fetching new vacancies from [%s](%s) →", b.deftechURL, b.deftechURL), telebot.ModeMarkdown, telebot.NoPreview, telebot.Silent)
 
 	// Fetch vacancy titles from the deftech.dou.ua page
 	vacancyInfos, err := b.FetchJobTitlesFromDeftech()
@@ -1584,7 +1584,7 @@ func (b *Bot) handleFetchNewest(c telebot.Context) error {
 func (b *Bot) handleFetchLatest(c telebot.Context) error {
 	log.Printf("Command /fetch_latest received")
 	// Show loading message
-	c.Send(fmt.Sprintf("Fetching latest vacancies from [%s](%s) →", b.deftechURL, b.deftechURL), telebot.ModeMarkdown, telebot.Silent)
+	c.Send(fmt.Sprintf("Fetching latest vacancies from [%s](%s) →", b.deftechURL, b.deftechURL), telebot.ModeMarkdown, telebot.NoPreview, telebot.Silent)
 
 	// Fetch vacancy titles from the deftech.dou.ua page
 	vacancyInfos, err := b.FetchJobTitlesFromDeftech()
