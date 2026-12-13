@@ -23,7 +23,7 @@ A Telegram bot that fetches and manages vacancies from [deftech.dou.ua/jobs](htt
 - **Automatic Posting**:
   - Configurable periodic fetching and posting of **new** deftech vacancies to the admin
   - Also posts each new vacancy as a separate message to a Telegram public/channel when `PUBLIC_CHAT_ID` is set
-  - Posts new vacancies and vacancies reopened after `REPOST_THRESHOLD_DAYS`; logs otherwise
+  - Posts new vacancies and saved vacancies that reappear after `VACANCY_REPOST_THRESHOLD_DAYS`; logs otherwise
   - Set `INTERVAL` in minutes to enable automatic vacancy updates
   - Fetches from the first 2 pages of job listings for comprehensive coverage
   - **New**: Automatic postings now include common action buttons for immediate interaction
@@ -71,7 +71,7 @@ DEFTECH_URL="https://deftech.dou.ua/jobs/?city=%D0%9A%D0%B8%D1%97%D0%B2" # Defte
 DB_NAME="deftech-tgbot.db"
 LIMIT=50    # Max vacancies to display in /fetch_latest and saved lists (20-200)
 COMPANIES_PER_MESSAGE=25 # Items per message for vacancy and company lists (1-100)
-REPOST_THRESHOLD_DAYS=30 # Minimum days before an inactive vacancy can be reposted (default 30)
+VACANCY_REPOST_THRESHOLD_DAYS=30 # Minimum days before a saved vacancy that reappears can be reposted again (default 30)
 ```
 
 ## Raspberry Pi Deployment
@@ -226,7 +226,7 @@ For Raspberry Pi deployment, see the [Raspberry Pi Deployment](#raspberry-pi-dep
 
 ### Automatic Posting
 
-If `INTERVAL` is set in the `.env` file (in minutes), the bot automatically fetches deftech vacancies at the specified interval. A vacancy is new when it has not been seen before. Vacancies are matched by a stable source ID extracted from the vacancy URL, with title plus URL as fallback. Existing vacancies update their activity status and are not republished while active. If a vacancy disappears and reappears after `REPOST_THRESHOLD_DAYS` (default 30), it is treated as reopened and published again. If `PUBLIC_CHAT_ID` is set, each new or reopened vacancy is posted to that Telegram public/channel as a separate message (without admin action buttons). If no vacancies need publication, the bot only logs the check.
+If `INTERVAL` is set in the `.env` file (in minutes), the bot automatically fetches deftech vacancies at the specified interval. A vacancy is new when it has not been seen before. Vacancies are matched by a stable source ID extracted from the vacancy URL, with title plus URL as fallback. Existing vacancies update their source-presence status and are not republished while continuously present in the fetched pages. If a saved vacancy disappears from the source and reappears after `VACANCY_REPOST_THRESHOLD_DAYS` (default 30) since its `last_published_at`, it is treated as reposted and published again. The threshold date is updated after every repost. The `is_hidden` database flag does not affect this rule. If `PUBLIC_CHAT_ID` is set, each new or reposted vacancy is posted to the Telegram public/channel as a separate message (without admin action buttons). If no vacancies need publication, the bot only logs the check.
 
 **New Feature**: Automatic postings now include common action buttons (Hide all, Get saved, etc.) for immediate interaction without needing to send additional commands. The `/get_saved_visible` command can still be used for manual fetching of all visible jobs.
 

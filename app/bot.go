@@ -170,7 +170,13 @@ func New(token string, adminID string, intervalStr string, publicChatIDStr strin
 	}
 
 	repostThresholdDays := 30
-	if raw := strings.TrimSpace(os.Getenv("REPOST_THRESHOLD_DAYS")); raw != "" {
+	if raw := strings.TrimSpace(os.Getenv("VACANCY_REPOST_THRESHOLD_DAYS")); raw != "" {
+		parsed, err := strconv.Atoi(raw)
+		if err != nil || parsed < 1 {
+			return nil, fmt.Errorf("invalid VACANCY_REPOST_THRESHOLD_DAYS: %q", raw)
+		}
+		repostThresholdDays = parsed
+	} else if raw := strings.TrimSpace(os.Getenv("REPOST_THRESHOLD_DAYS")); raw != "" {
 		parsed, err := strconv.Atoi(raw)
 		if err != nil || parsed < 1 {
 			return nil, fmt.Errorf("invalid REPOST_THRESHOLD_DAYS: %q", raw)
@@ -362,24 +368,24 @@ func (r *SQLiteVacancyRepository) SyncVacancies(vacancies []VacancyInfo, repostT
 	}
 	defer tx.Rollback()
 
-	activityRows, err := tx.Query(`SELECT vacancy_id, is_active, last_seen_at FROM vacancy_activity`)
+	activityRows, err := tx.Query(`SELECT vacancy_id, is_active, last_published_at FROM vacancy_activity`)
 	if err != nil {
 		return nil, err
 	}
-	type activityState struct {
-		isActive bool
-		lastSeen time.Time
+	type sourceState struct {
+		wasSeenInSource bool
+		lastPublishedAt time.Time
 	}
-	activity := make(map[int]activityState)
+	sourceStates := make(map[int]sourceState)
 	for activityRows.Next() {
 		var vacancyID int
 		var isActive bool
-		var lastSeen time.Time
-		if err := activityRows.Scan(&vacancyID, &isActive, &lastSeen); err != nil {
+		var lastPublishedAt time.Time
+		if err := activityRows.Scan(&vacancyID, &isActive, &lastPublishedAt); err != nil {
 			activityRows.Close()
 			return nil, err
 		}
-		activity[vacancyID] = activityState{isActive: isActive, lastSeen: lastSeen}
+		sourceStates[vacancyID] = sourceState{wasSeenInSource: isActive, lastPublishedAt: lastPublishedAt}
 	}
 	activityRows.Close()
 
@@ -444,21 +450,24 @@ func (r *SQLiteVacancyRepository) SyncVacancies(vacancies []VacancyInfo, repostT
 			}
 			candidates = append(candidates, VacancyPublicationCandidate{Vacancy: vacancy, Reason: "new"})
 		} else {
-			state := activity[vacancyID]
+			state := sourceStates[vacancyID]
 			if _, err := tx.Exec(`UPDATE vacancies SET title = ?, url = ?, company_id = ? WHERE id = ?`, vacancy.Title, vacancy.URL, companyID, vacancyID); err != nil {
 				return nil, err
 			}
 
 			shouldRepost := false
-			if _, exists := activity[vacancyID]; exists {
-				shouldRepost = !state.isActive && !state.lastSeen.IsZero() && now.Sub(state.lastSeen) >= repostThreshold
+			if _, exists := sourceStates[vacancyID]; exists {
+				// is_hidden and database visibility do not affect reposting.
+				// Repost only after the saved vacancy is seen again and the threshold
+				// since its last publication has elapsed.
+				shouldRepost = !state.wasSeenInSource && !state.lastPublishedAt.IsZero() && now.Sub(state.lastPublishedAt) >= repostThreshold
 			} else {
 				var createdAt time.Time
 				if err := tx.QueryRow(`SELECT created_at FROM vacancies WHERE id = ?`, vacancyID).Scan(&createdAt); err != nil {
 					return nil, err
 				}
 				shouldRepost = false
-				state.lastSeen = createdAt
+				state.lastPublishedAt = createdAt
 			}
 
 			if _, err := tx.Exec(`INSERT INTO vacancy_activity (vacancy_id, source_key, is_active, last_seen_at, last_published_at)
