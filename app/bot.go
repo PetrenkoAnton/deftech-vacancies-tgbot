@@ -65,6 +65,11 @@ type VacancyInfo struct {
 	URL        string
 }
 
+type VacancyPublicationCandidate struct {
+	Vacancy VacancyInfo
+	Reason  string
+}
+
 // XHRResponse represents the response from xhr-load endpoint
 type XHRResponse struct {
 	HTML string `json:"html"`
@@ -82,6 +87,7 @@ type MessageFormatter interface {
 type VacancyRepository interface {
 	SaveVacancy(title, url, company string) error
 	VacancyExists(title string) bool
+	SyncVacancies(vacancies []VacancyInfo, repostThreshold time.Duration) ([]VacancyPublicationCandidate, error)
 	GetVisibleVacancies() ([]Vacancy, error)
 	GetLatestVacancies(limit int) ([]Vacancy, error)
 	GetTotalVacancyCount() (int, error)
@@ -144,6 +150,7 @@ type Bot struct {
 	deftechURL          string
 	limit               int
 	companiesPerMessage int
+	repostThreshold     time.Duration
 	version             string
 	buildVersion        string
 	fetchMu             sync.Mutex
@@ -160,6 +167,15 @@ func New(token string, adminID string, intervalStr string, publicChatIDStr strin
 	b, err := telebot.NewBot(pref)
 	if err != nil {
 		return nil, err
+	}
+
+	repostThresholdDays := 30
+	if raw := strings.TrimSpace(os.Getenv("REPOST_THRESHOLD_DAYS")); raw != "" {
+		parsed, err := strconv.Atoi(raw)
+		if err != nil || parsed < 1 {
+			return nil, fmt.Errorf("invalid REPOST_THRESHOLD_DAYS: %q", raw)
+		}
+		repostThresholdDays = parsed
 	}
 
 	// Initialize HTTP client with cookie jar
@@ -237,6 +253,7 @@ func New(token string, adminID string, intervalStr string, publicChatIDStr strin
 		deftechURL:          deftechURL,
 		limit:               limit,
 		companiesPerMessage: companiesPerMessage,
+		repostThreshold:     time.Duration(repostThresholdDays) * 24 * time.Hour,
 		version:             version,
 		buildVersion:        buildVersion,
 	}
@@ -325,6 +342,149 @@ func (r *SQLiteVacancyRepository) VacancyExists(title string) bool {
 	query := `SELECT COUNT(*) FROM vacancies WHERE title = ?`
 	r.db.QueryRow(query, title).Scan(&count)
 	return count > 0
+}
+
+func vacancySourceKey(vacancy VacancyInfo) string {
+	parts := strings.Split(vacancy.URL, "/vacancies/")
+	if len(parts) == 2 {
+		id := strings.Trim(strings.SplitN(parts[1], "?", 2)[0], "/")
+		if id != "" {
+			return "vacancy:" + id
+		}
+	}
+	return "title-url:" + strings.TrimSpace(vacancy.Title) + "|" + strings.TrimSpace(vacancy.URL)
+}
+
+func (r *SQLiteVacancyRepository) SyncVacancies(vacancies []VacancyInfo, repostThreshold time.Duration) ([]VacancyPublicationCandidate, error) {
+	tx, err := r.db.Begin()
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback()
+
+	activityRows, err := tx.Query(`SELECT vacancy_id, is_active, last_seen_at FROM vacancy_activity`)
+	if err != nil {
+		return nil, err
+	}
+	type activityState struct {
+		isActive bool
+		lastSeen time.Time
+	}
+	activity := make(map[int]activityState)
+	for activityRows.Next() {
+		var vacancyID int
+		var isActive bool
+		var lastSeen time.Time
+		if err := activityRows.Scan(&vacancyID, &isActive, &lastSeen); err != nil {
+			activityRows.Close()
+			return nil, err
+		}
+		activity[vacancyID] = activityState{isActive: isActive, lastSeen: lastSeen}
+	}
+	activityRows.Close()
+
+	if _, err := tx.Exec(`UPDATE vacancy_activity SET is_active = FALSE`); err != nil {
+		return nil, err
+	}
+
+	now := time.Now().UTC()
+	var candidates []VacancyPublicationCandidate
+	seenVacancyIDs := make(map[int]bool)
+
+	for _, vacancy := range vacancies {
+		sourceKey := vacancySourceKey(vacancy)
+		companyName := strings.TrimSpace(vacancy.Company)
+		if companyName == "" {
+			companyName = "Unknown"
+		}
+
+		var companyID int
+		err := tx.QueryRow(`SELECT id FROM companies WHERE name = ?`, companyName).Scan(&companyID)
+		if err == sql.ErrNoRows {
+			result, err := tx.Exec(`INSERT INTO companies (name, created_at) VALUES (?, ?)`, companyName, now)
+			if err != nil {
+				return nil, err
+			}
+			id, err := result.LastInsertId()
+			if err != nil {
+				return nil, err
+			}
+			companyID = int(id)
+		} else if err != nil {
+			return nil, err
+		}
+
+		var vacancyID int
+		var found bool
+		err = tx.QueryRow(`SELECT v.id FROM vacancies v JOIN vacancy_activity va ON va.vacancy_id = v.id WHERE va.source_key = ?`, sourceKey).Scan(&vacancyID)
+		if err == sql.ErrNoRows && strings.HasPrefix(sourceKey, "vacancy:") {
+			err = tx.QueryRow(`SELECT id FROM vacancies WHERE title = ? AND url = ?`, vacancy.Title, vacancy.URL).Scan(&vacancyID)
+		}
+		if err == nil {
+			found = true
+		} else if err != sql.ErrNoRows {
+			return nil, err
+		}
+
+		if !found {
+			result, err := tx.Exec(`INSERT INTO vacancies (title, url, company_id, is_hidden, created_at) VALUES (?, ?, ?, FALSE, ?)`, vacancy.Title, vacancy.URL, companyID, now)
+			if err != nil {
+				return nil, err
+			}
+			id, err := result.LastInsertId()
+			if err != nil {
+				return nil, err
+			}
+			vacancyID = int(id)
+			if _, err := tx.Exec(`INSERT INTO vacancy_activity (vacancy_id, source_key, is_active, last_seen_at, last_published_at) VALUES (?, ?, TRUE, ?, ?)`, vacancyID, sourceKey, now, now); err != nil {
+				return nil, err
+			}
+			if _, err := tx.Exec(`INSERT INTO vacancy_publications (vacancy_id, published_at, reason) VALUES (?, ?, 'new')`, vacancyID, now); err != nil {
+				return nil, err
+			}
+			candidates = append(candidates, VacancyPublicationCandidate{Vacancy: vacancy, Reason: "new"})
+		} else {
+			state := activity[vacancyID]
+			if _, err := tx.Exec(`UPDATE vacancies SET title = ?, url = ?, company_id = ? WHERE id = ?`, vacancy.Title, vacancy.URL, companyID, vacancyID); err != nil {
+				return nil, err
+			}
+
+			shouldRepost := false
+			if _, exists := activity[vacancyID]; exists {
+				shouldRepost = !state.isActive && !state.lastSeen.IsZero() && now.Sub(state.lastSeen) >= repostThreshold
+			} else {
+				var createdAt time.Time
+				if err := tx.QueryRow(`SELECT created_at FROM vacancies WHERE id = ?`, vacancyID).Scan(&createdAt); err != nil {
+					return nil, err
+				}
+				shouldRepost = false
+				state.lastSeen = createdAt
+			}
+
+			if _, err := tx.Exec(`INSERT INTO vacancy_activity (vacancy_id, source_key, is_active, last_seen_at, last_published_at)
+				VALUES (?, ?, TRUE, ?, COALESCE((SELECT last_published_at FROM vacancy_activity WHERE vacancy_id = ?), ?))
+				ON CONFLICT(vacancy_id) DO UPDATE SET source_key = excluded.source_key, is_active = TRUE, last_seen_at = excluded.last_seen_at`, vacancyID, sourceKey, now, vacancyID, now); err != nil {
+				return nil, err
+			}
+
+			if shouldRepost {
+				if _, err := tx.Exec(`UPDATE vacancy_activity SET last_published_at = ? WHERE vacancy_id = ?`, now, vacancyID); err != nil {
+					return nil, err
+				}
+				if _, err := tx.Exec(`INSERT INTO vacancy_publications (vacancy_id, published_at, reason) VALUES (?, ?, 'repost')`, vacancyID, now); err != nil {
+					return nil, err
+				}
+				candidates = append(candidates, VacancyPublicationCandidate{Vacancy: vacancy, Reason: "repost"})
+			}
+		}
+		seenVacancyIDs[vacancyID] = true
+	}
+
+	if err := tx.Commit(); err != nil {
+		return nil, err
+	}
+	_ = seenVacancyIDs
+	return candidates, nil
 }
 
 func (r *SQLiteVacancyRepository) GetVisibleVacancies() ([]Vacancy, error) {
@@ -675,7 +835,122 @@ func runMigrations(db *sql.DB) error {
 			return err
 		}
 	}
-	return nil
+	return backfillVacancyActivity(db)
+}
+
+func backfillVacancyActivity(db *sql.DB) error {
+	tx, err := db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+
+	type existingVacancy struct {
+		id        int
+		title     string
+		url       string
+		isHidden  bool
+		createdAt time.Time
+	}
+
+	rows, err := tx.Query(`SELECT id, title, COALESCE(url, ''), is_hidden, created_at FROM vacancies ORDER BY id ASC`)
+	if err != nil {
+		return err
+	}
+
+	var vacancies []existingVacancy
+	for rows.Next() {
+		var vacancy existingVacancy
+		if err := rows.Scan(&vacancy.id, &vacancy.title, &vacancy.url, &vacancy.isHidden, &vacancy.createdAt); err != nil {
+			rows.Close()
+			return err
+		}
+		vacancies = append(vacancies, vacancy)
+	}
+	rows.Close()
+
+	canonical := make(map[string]int)
+	duplicateIDs := make([]int, 0)
+	for _, vacancy := range vacancies {
+		key := "title-url:" + strings.TrimSpace(vacancy.title) + "|" + strings.TrimSpace(vacancy.url)
+		if strings.TrimSpace(vacancy.url) != "" {
+			key = vacancySourceKey(VacancyInfo{Title: vacancy.title, URL: vacancy.url})
+		}
+
+		canonicalID, exists := canonical[key]
+		if !exists {
+			canonical[key] = vacancy.id
+			continue
+		}
+
+		duplicateIDs = append(duplicateIDs, vacancy.id)
+		var canonicalHidden bool
+		var canonicalCreated time.Time
+		if err := tx.QueryRow(`SELECT is_hidden, created_at FROM vacancies WHERE id = ?`, canonicalID).Scan(&canonicalHidden, &canonicalCreated); err != nil {
+			return err
+		}
+		if vacancy.isHidden && !canonicalHidden {
+			if _, err := tx.Exec(`UPDATE vacancies SET is_hidden = TRUE WHERE id = ?`, canonicalID); err != nil {
+				return err
+			}
+		}
+		if !vacancy.createdAt.IsZero() && (canonicalCreated.IsZero() || vacancy.createdAt.Before(canonicalCreated)) {
+			if _, err := tx.Exec(`UPDATE vacancies SET created_at = ? WHERE id = ?`, vacancy.createdAt, canonicalID); err != nil {
+				return err
+			}
+		}
+	}
+
+	for _, duplicateID := range duplicateIDs {
+		if _, err := tx.Exec(`DELETE FROM vacancies WHERE id = ?`, duplicateID); err != nil {
+			return err
+		}
+	}
+
+	now := time.Now().UTC()
+	if _, err := tx.Exec(`DELETE FROM vacancy_activity WHERE vacancy_id NOT IN (SELECT id FROM vacancies)`); err != nil {
+		return err
+	}
+
+	rows, err = tx.Query(`SELECT id, title, COALESCE(url, ''), created_at FROM vacancies ORDER BY id ASC`)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+
+	for rows.Next() {
+		var id int
+		var title, rawURL string
+		var createdAt time.Time
+		if err := rows.Scan(&id, &title, &rawURL, &createdAt); err != nil {
+			return err
+		}
+		if createdAt.IsZero() {
+			createdAt = now
+		}
+
+		sourceKey := vacancySourceKey(VacancyInfo{Title: title, URL: rawURL})
+		if strings.TrimSpace(rawURL) == "" {
+			sourceKey = "title-url:" + strings.TrimSpace(title) + "|"
+		}
+
+		var existingID int
+		err := tx.QueryRow(`SELECT vacancy_id FROM vacancy_activity WHERE source_key = ?`, sourceKey).Scan(&existingID)
+		if err == sql.ErrNoRows {
+			if _, err := tx.Exec(`INSERT INTO vacancy_activity (vacancy_id, source_key, is_active, last_seen_at, last_published_at) VALUES (?, ?, TRUE, ?, ?)`, id, sourceKey, createdAt, createdAt); err != nil {
+				return err
+			}
+		} else if err != nil {
+			return err
+		}
+	}
+	rows.Close()
+
+	if _, err := tx.Exec(`CREATE UNIQUE INDEX IF NOT EXISTS idx_vacancies_url_unique ON vacancies(url) WHERE url IS NOT NULL AND url <> ''`); err != nil {
+		return err
+	}
+
+	return tx.Commit()
 }
 
 // vacancyExists checks if a vacancy with the given title already exists
@@ -817,18 +1092,14 @@ func (b *Bot) postDeftechVacancies() error {
 		return fmt.Errorf("error fetching vacancy titles from deftech: %w", err)
 	}
 
-	// Check for new jobs and save them
+	candidates, err := b.vacancyRepo.SyncVacancies(vacancyInfos, b.repostThreshold)
+	if err != nil {
+		return fmt.Errorf("error syncing vacancies: %w", err)
+	}
+
 	var newVacancyInfos []VacancyInfo
-	for _, vacancyInfo := range vacancyInfos {
-		if !b.vacancyExists(vacancyInfo.Title) {
-			// This is a new vacancy
-			err := b.saveVacancy(vacancyInfo.Title, vacancyInfo.URL, vacancyInfo.Company)
-			if err != nil {
-				log.Printf("Error saving new vacancy to DB: %v", err)
-			} else {
-				newVacancyInfos = append(newVacancyInfos, vacancyInfo)
-			}
-		}
+	for _, candidate := range candidates {
+		newVacancyInfos = append(newVacancyInfos, candidate.Vacancy)
 	}
 
 	// If no new vacancies, just log and return
@@ -880,9 +1151,11 @@ func (b *Bot) postDeftechVacancies() error {
 		}
 	}
 	if err != nil {
-		for _, vacancyInfo := range newVacancyInfos {
-			if _, deleteErr := b.db.Exec("DELETE FROM vacancies WHERE title = ?", vacancyInfo.Title); deleteErr != nil {
-				log.Printf("Error rolling back unsent vacancy %q: %v", vacancyInfo.Title, deleteErr)
+		for _, candidate := range candidates {
+			if candidate.Reason == "new" {
+				if _, deleteErr := b.db.Exec("DELETE FROM vacancies WHERE title = ?", candidate.Vacancy.Title); deleteErr != nil {
+					log.Printf("Error rolling back unsent new vacancy %q: %v", candidate.Vacancy.Title, deleteErr)
+				}
 			}
 		}
 		return fmt.Errorf("error sending new vacancies after %d attempts: %w", maxRetries, err)
@@ -1249,18 +1522,15 @@ func (b *Bot) handleFetchNewest(c telebot.Context) error {
 		return c.Send(fmt.Sprintf("Error fetching vacancies: %v", err), b.keyboardBuilder.GetCommandKeyboard(), telebot.Silent)
 	}
 
-	// Check for new jobs and save them
+	candidates, err := b.vacancyRepo.SyncVacancies(vacancyInfos, b.repostThreshold)
+	if err != nil {
+		log.Printf("Error syncing vacancies: %v", err)
+		return c.Send(fmt.Sprintf("Error syncing vacancies: %v", err), b.keyboardBuilder.GetCommandKeyboard(), telebot.Silent)
+	}
+
 	var newVacancyInfos []VacancyInfo
-	for _, vacancyInfo := range vacancyInfos {
-		if !b.vacancyExists(vacancyInfo.Title) {
-			// This is a new vacancy
-			err := b.saveVacancy(vacancyInfo.Title, vacancyInfo.URL, vacancyInfo.Company)
-			if err != nil {
-				log.Printf("Error saving new vacancy to DB: %v", err)
-			} else {
-				newVacancyInfos = append(newVacancyInfos, vacancyInfo)
-			}
-		}
+	for _, candidate := range candidates {
+		newVacancyInfos = append(newVacancyInfos, candidate.Vacancy)
 	}
 
 	// If no new vacancies, send message and return
@@ -1284,9 +1554,11 @@ func (b *Bot) handleFetchNewest(c telebot.Context) error {
 	}
 
 	if err := c.Send(message.String(), telebot.ModeMarkdown, telebot.NoPreview, b.keyboardBuilder.GetCommandKeyboardWithHideAll(), telebot.Silent); err != nil {
-		for _, vacancyInfo := range newVacancyInfos {
-			if _, deleteErr := b.db.Exec("DELETE FROM vacancies WHERE title = ?", vacancyInfo.Title); deleteErr != nil {
-				log.Printf("Error rolling back unsent vacancy %q: %v", vacancyInfo.Title, deleteErr)
+		for _, candidate := range candidates {
+			if candidate.Reason == "new" {
+				if _, deleteErr := b.db.Exec("DELETE FROM vacancies WHERE title = ?", candidate.Vacancy.Title); deleteErr != nil {
+					log.Printf("Error rolling back unsent new vacancy %q: %v", candidate.Vacancy.Title, deleteErr)
+				}
 			}
 		}
 		return err
