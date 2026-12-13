@@ -22,7 +22,7 @@ A Telegram bot that fetches and manages vacancies from [deftech.dou.ua/jobs](htt
 
 - **Automatic Posting**:
   - Configurable periodic fetching and posting of **new** deftech vacancies to the admin
-  - Also posts new vacancies to a Telegram public/channel when `PUBLIC_CHAT_ID` is set
+  - Also posts each new vacancy as a separate message to a Telegram public/channel when `PUBLIC_CHAT_ID` is set
   - Only posts when new vacancies are discovered; logs otherwise
   - Set `INTERVAL` in minutes to enable automatic vacancy updates
   - Fetches from the first 2 pages of job listings for comprehensive coverage
@@ -225,7 +225,7 @@ For Raspberry Pi deployment, see the [Raspberry Pi Deployment](#raspberry-pi-dep
 
 ### Automatic Posting
 
-If `INTERVAL` is set in the `.env` file (in minutes), the bot will automatically fetch deftech vacancies at the specified interval. It will only post to the admin when **new vacancies are discovered**. If `PUBLIC_CHAT_ID` is set, the same new vacancies are also posted to that Telegram public/channel (without admin action buttons). If no new vacancies are found, it will simply log the check without posting anything. 
+If `INTERVAL` is set in the `.env` file (in minutes), the bot will automatically fetch deftech vacancies at the specified interval. It will only post to the admin when **new vacancies are discovered**. If `PUBLIC_CHAT_ID` is set, each new vacancy is also posted to that Telegram public/channel as a separate message (without admin action buttons). If no new vacancies are found, it will simply log the check without posting anything.
 
 **New Feature**: Automatic postings now include common action buttons (Hide all, Get saved, etc.) for immediate interaction without needing to send additional commands. The `/get_saved_visible` command can still be used for manual fetching of all visible jobs.
 

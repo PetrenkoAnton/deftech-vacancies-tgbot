@@ -904,15 +904,9 @@ func newVacanciesHeading(count int) string {
 	return "**New vacancies:**\n\n"
 }
 
-func (b *Bot) formatPublicVacanciesMessage(vacancies []VacancyInfo) string {
-	var message strings.Builder
-
-	for _, vacancyInfo := range vacancies {
-		company := formatCompanyForPublic(vacancyInfo.Company, vacancyInfo.CompanyURL)
-		message.WriteString(fmt.Sprintf("[%s](%s) @ %s\n", escapeMarkdownLinkText(vacancyInfo.Title), vacancyInfo.URL, company))
-	}
-
-	return message.String()
+func (b *Bot) formatPublicVacancyMessage(vacancyInfo VacancyInfo) string {
+	company := formatCompanyForPublic(vacancyInfo.Company, vacancyInfo.CompanyURL)
+	return fmt.Sprintf("[%s](%s) @ %s", escapeMarkdownLinkText(vacancyInfo.Title), vacancyInfo.URL, company)
 }
 
 func formatCompanyForPublic(company, companyURL string) string {
@@ -951,23 +945,29 @@ func (b *Bot) postNewVacanciesToPublic(vacancies []VacancyInfo) error {
 	}
 
 	chat := &telebot.Chat{ID: b.publicChatID}
-	message := b.formatPublicVacanciesMessage(vacancies)
-
-	var err error
 	maxRetries := 3
-	for attempt := 1; attempt <= maxRetries; attempt++ {
-		_, err = b.telebot.Send(chat, message, telebot.ModeMarkdown, telebot.NoPreview, telebot.Silent)
-		if err == nil {
-			log.Printf("Posted %d new vacancies to public chat %d", len(vacancies), b.publicChatID)
-			return nil
+
+	for _, vacancyInfo := range vacancies {
+		message := b.formatPublicVacancyMessage(vacancyInfo)
+		var err error
+
+		for attempt := 1; attempt <= maxRetries; attempt++ {
+			_, err = b.telebot.Send(chat, message, telebot.ModeMarkdown, telebot.NoPreview, telebot.Silent)
+			if err == nil {
+				break
+			}
+			log.Printf("Attempt %d failed to send vacancy %q to public chat: %v", attempt, vacancyInfo.Title, err)
+			if attempt < maxRetries {
+				time.Sleep(time.Duration(attempt) * 5 * time.Second)
+			}
 		}
-		log.Printf("Attempt %d failed to send new vacancies to public chat: %v", attempt, err)
-		if attempt < maxRetries {
-			time.Sleep(time.Duration(attempt) * 5 * time.Second)
+		if err != nil {
+			return fmt.Errorf("error sending vacancy %q to public chat after %d attempts: %w", vacancyInfo.Title, maxRetries, err)
 		}
 	}
 
-	return fmt.Errorf("error sending new vacancies to public chat after %d attempts: %w", maxRetries, err)
+	log.Printf("Posted %d new vacancies as separate messages to public chat %d", len(vacancies), b.publicChatID)
+	return nil
 }
 
 // handleStart handles the /start command
